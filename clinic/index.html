@@ -327,6 +327,16 @@ window.CLINIC_CONFIG = Object.freeze({
     </header>
 
     <main class="container mx-auto px-3 md:px-4 py-3 md:py-6 mb-24 md:mb-10">
+      <div id="save-alert" role="alert" class="hidden mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+        <p id="save-alert-message" class="font-semibold"></p>
+        <div id="save-alert-versions" class="hidden mt-2 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white p-2 text-xs text-slate-700"></div>
+        <div class="mt-2 flex flex-wrap gap-2">
+          <button id="save-alert-export" class="btn btn-secondary text-xs">导出备份</button>
+          <button id="save-alert-retry" class="btn btn-secondary text-xs">重试同步</button>
+          <button id="save-alert-local" class="hidden btn btn-secondary text-xs">冲突资料保留本机版本</button>
+          <button id="save-alert-cloud" class="hidden btn btn-secondary text-xs">冲突资料采用云端版本</button>
+        </div>
+      </div>
       <section id="patients-page" class="page-section animate-fade-in">
         <div class="hidden md:flex flex-col sm:flex-row justify-between items-start sm:items-center mb-4 md:mb-5 gap-3 md:gap-4">
           <div>
@@ -657,9 +667,9 @@ window.CLINIC_CONFIG = Object.freeze({
         </button>
         <label class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-slate-50 active:bg-slate-100 cursor-pointer">
           <span class="w-8 h-8 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center shrink-0"><i class="fa-solid fa-upload text-sm"></i></span>
-          <span class="flex-1 text-sm font-bold text-slate-700">导入 Excel</span>
+          <span class="flex-1 text-sm font-bold text-slate-700">导入备份</span>
           <i class="fa-solid fa-angle-right text-xs text-slate-300"></i>
-          <input type="file" id="import-excel" class="hidden" accept=".xlsx,.xls">
+          <input type="file" id="import-excel" class="hidden" accept=".xlsx,.xls,.json">
         </label>
         <button id="open-merge" class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-slate-50 active:bg-slate-100 text-left">
           <span class="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center shrink-0"><i class="fa-solid fa-code-merge text-sm"></i></span>
@@ -998,6 +1008,18 @@ window.CLINIC_CONFIG = Object.freeze({
     };
     const uid = (prefix) => `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const RECORD_ID_PATTERN = /^[A-Za-z0-9_-]{1,120}$/;
+    const isValidDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+      && !Number.isNaN(Date.parse(`${value}T00:00:00Z`))
+      && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+    const recordJson = value => value == null ? null : JSON.stringify(value, (key, item) =>
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
+    const validateNumber = (value, label, integer = false) => {
+      if (value != null && typeof value !== 'number' && typeof value !== 'string') throw new Error(`${label}格式无效`);
+      const number = Number(value ?? 0);
+      if (!Number.isFinite(number) || number < 0 || (integer && !Number.isInteger(number))) throw new Error(`${label}必须为非负${integer ? '整数' : '数字'}`);
+      return number;
+    };
     const assertRecordId = (value, field = 'ID', { optional = false } = {}) => {
       if (optional && (value === null || value === undefined || value === '')) return null;
       const id = String(value || '');
@@ -1005,19 +1027,26 @@ window.CLINIC_CONFIG = Object.freeze({
       return id;
     };
     const validateRecord = (record, type) => {
-      if (!record || typeof record !== 'object') throw new Error('数据记录格式无效');
+      if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('数据记录格式无效');
       record.id = assertRecordId(record.id, type === 'patient' ? '患者ID' : type === 'todo' ? '待办ID' : '流水ID');
       if (type === 'patient') {
+        if (typeof record.name !== 'string' || !record.name.trim()) throw new Error('患者姓名不能为空');
+        if (record.tags != null && (!Array.isArray(record.tags) || record.tags.some(tag => typeof tag !== 'string'))) throw new Error('患者标签格式无效');
         record.lenderId = assertRecordId(record.lenderId, '关联用卡人ID', { optional: true });
         record.referrerId = assertRecordId(record.referrerId, '推荐人ID', { optional: true });
       } else if (type === 'treatment') {
         record.pid = assertRecordId(record.pid, '患者ID');
         record.borrowerId = assertRecordId(record.borrowerId, '实际用卡人ID', { optional: true });
+        if (!['purchase', 'consume', 'medicine'].includes(record.type)) throw new Error('流水类型无效');
+        if (!isValidDate(record.date)) throw new Error('流水日期无效');
+        for (const field of ['count', 'moxaTotal', 'moxaCount']) record[field] = validateNumber(record[field], '次数', true);
+        for (const field of ['amount', 'income']) record[field] = validateNumber(record[field], '金额');
       } else {
         record.ownerId = assertRecordId(record.ownerId, '待办归属');
         record.text = String(record.text || '').trim().slice(0, 120);
         if (!record.text) throw new Error('待办内容不能为空');
-        record.dueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(record.dueDate || '')) ? record.dueDate : '';
+        if (record.dueDate && !isValidDate(record.dueDate)) throw new Error('待办日期无效');
+        record.dueDate = record.dueDate || '';
         record.startTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(record.startTime || '')) ? record.startTime : '';
         record.endTime = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(record.endTime || '')) ? record.endTime : '';
         if (!record.startTime) record.endTime = '';
@@ -1036,6 +1065,26 @@ window.CLINIC_CONFIG = Object.freeze({
         seenIds.add(record.id);
       });
       return validated;
+    };
+    const validateDataset = data => {
+      const patients = validateCollection(data.patients, 'patient');
+      const treatments = validateCollection(data.treatments, 'treatment');
+      const todos = validateCollection(data.todos, 'todo');
+      const patientIds = new Set(patients.map(patient => patient.id));
+      for (const patient of patients) {
+        for (const field of ['lenderId', 'referrerId']) {
+          if (patient[field] && !patientIds.has(patient[field])) throw new Error(`患者 ${patient.name} 的关联档案不存在`);
+        }
+      }
+      const courseNos = new Set();
+      for (const record of treatments) {
+        if (!patientIds.has(record.pid) || (record.borrowerId && !patientIds.has(record.borrowerId))) throw new Error(`流水 ${record.id} 引用的患者不存在`);
+        if (record.type === 'purchase' && record.courseNo) {
+          if (courseNos.has(String(record.courseNo))) throw new Error(`疗程编号重复：${record.courseNo}`);
+          courseNos.add(String(record.courseNo));
+        }
+      }
+      return { patients, treatments, todos };
     };
     const compareRecordsNewestFirst = (a, b) => {
       const dateOrder = String(b?.date || '').localeCompare(String(a?.date || ''));
@@ -1102,6 +1151,10 @@ window.CLINIC_CONFIG = Object.freeze({
 
     const ui = {
       showToast(msg, type = 'info') {
+        if (type === 'success' && dataStore.localSaveFailed) {
+          msg = '本机尚未安全保存，请先导出备份，并查看页面顶部提示';
+          type = 'warning';
+        }
         const styles = {
           success: 'bg-white border-l-4 border-success text-slate-700 fa-solid fa-circle-check text-success',
           error: 'bg-red-50 border border-red-200 text-red-800 fa-solid fa-circle-exclamation text-danger',
@@ -1119,6 +1172,7 @@ window.CLINIC_CONFIG = Object.freeze({
         }, 3000);
       },
       showActionToast(msg, actionLabel, actionFn, type = 'success') {
+        if (dataStore.localSaveFailed) { msg = '本机尚未安全保存，请先导出备份'; type = 'warning'; }
         const styles = {
           success: 'bg-white border-l-4 border-success text-slate-700 fa-solid fa-circle-check text-success',
           warning: 'bg-amber-50 border border-amber-200 text-amber-800 fa-solid fa-triangle-exclamation text-warning',
@@ -1307,7 +1361,7 @@ window.CLINIC_CONFIG = Object.freeze({
     };
 
     const dataStore = {
-      keys: { P: 'clinic_patients', T: 'clinic_treatments', O: 'clinic_todos', B: 'clinic_auto_backups', U: 'clinic_last_undo', D: 'clinic_pending_sync_v1' },
+      keys: { P: 'clinic_patients', T: 'clinic_treatments', O: 'clinic_todos', S: 'clinic_state_v2', B: 'clinic_auto_backups', U: 'clinic_last_undo', D: 'clinic_pending_sync_v1' },
       patients: [],
       treatments: [],
       todos: [],
@@ -1321,10 +1375,6 @@ window.CLINIC_CONFIG = Object.freeze({
       syncedPatients: new Map(),
       syncedTreatments: new Map(),
       syncedTodos: new Map(),
-      syncedPatientIndexes: new Map(),
-      syncedTreatmentIndexes: new Map(),
-      syncedTodoIndexes: new Map(),
-      cloudCollectionMode: 'array',
       hasCloudBaseline: false,
       cloudLoading: false,
       cloudLoadFailed: false,
@@ -1333,6 +1383,18 @@ window.CLINIC_CONFIG = Object.freeze({
       pendingForceFull: false,
       mutationVersion: 0,
       localStorageRecovered: false,
+      localSaveFailed: false,
+      localLoadFailed: false,
+      localWriteConflict: false,
+      localRevision: null,
+      localSaveError: '',
+      syncError: '',
+      syncConflict: null,
+      collections: [
+        ['patients', 'syncedPatients', 'deletedPatientIds'],
+        ['treatments', 'syncedTreatments', 'deletedTreatmentIds'],
+        ['todos', 'syncedTodos', 'deletedTodoIds']
+      ],
       syncState: { dirty: false, deletedPatientIds: [], deletedTreatmentIds: [], deletedTodoIds: [] },
 
       async fetchWithRetry(url, options = {}, retries = 3, delay = 700, timeoutMs = 12000) {
@@ -1343,19 +1405,17 @@ window.CLINIC_CONFIG = Object.freeze({
           headers: { ...options.headers },
           signal: controller.signal
         };
-        if (authSession.isConfigured()) {
-          const idToken = await authSession.getIdToken();
-          requestOptions.headers.Authorization = `Bearer ${idToken}`;
-        }
-        if (!requestOptions.method || requestOptions.method.toUpperCase() === 'GET') {
-          requestOptions.cache = 'no-store';
-        }
         try {
+          if (authSession.isConfigured()) {
+            const idToken = await authSession.getIdToken();
+            requestOptions.headers.Authorization = `Bearer ${idToken}`;
+          }
+          if (!requestOptions.method || requestOptions.method.toUpperCase() === 'GET') requestOptions.cache = 'no-store';
           const res = await fetch(url, requestOptions);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
           return res;
         } catch (error) {
-          if (retries <= 0) throw error;
+          if (retries <= 0 || (error.status >= 400 && error.status < 500)) throw error;
           await new Promise(resolve => setTimeout(resolve, delay));
           return dataStore.fetchWithRetry(url, options, retries - 1, delay * 1.7, timeoutMs);
         } finally {
@@ -1363,142 +1423,136 @@ window.CLINIC_CONFIG = Object.freeze({
         }
       },
 
-      readLocalCollection(key) {
-        try {
-          const value = JSON.parse(localStorage.getItem(key) || '[]');
-          if (!Array.isArray(value)) throw new Error('Invalid local collection');
-          const type = key === dataStore.keys.P ? 'patient' : key === dataStore.keys.T ? 'treatment' : 'todo';
-          return validateCollection(value, type);
-        } catch {
-          dataStore.localStorageRecovered = true;
-          return [];
-        }
+      snapshot() {
+        return JSON.parse(JSON.stringify({ patients: dataStore.patients, treatments: dataStore.treatments, todos: dataStore.todos }));
       },
 
       initLocal() {
-        dataStore.patients = dataStore.readLocalCollection(dataStore.keys.P);
-        dataStore.treatments = dataStore.readLocalCollection(dataStore.keys.T);
-        dataStore.todos = dataStore.readLocalCollection(dataStore.keys.O);
         try {
-          const state = JSON.parse(localStorage.getItem(dataStore.keys.D) || 'null');
-          if (state && typeof state === 'object') {
-            dataStore.syncState = {
-              dirty: Boolean(state.dirty),
-              deletedPatientIds: Array.isArray(state.deletedPatientIds) ? state.deletedPatientIds : [],
-              deletedTreatmentIds: Array.isArray(state.deletedTreatmentIds) ? state.deletedTreatmentIds : [],
-              deletedTodoIds: Array.isArray(state.deletedTodoIds) ? state.deletedTodoIds : []
-            };
+          const raw = localStorage.getItem(dataStore.keys.S);
+          if (raw) {
+            const saved = JSON.parse(raw);
+            if (saved.version !== 2) throw new Error('本地数据版本无效');
+            assertRecordId(saved.revision, '本地版本');
+            if (!saved.syncState || typeof saved.syncState !== 'object') throw new Error('离线修改状态无效');
+            for (const [path, field] of dataStore.collections) {
+              if (!Array.isArray(saved.baseline?.[path]) || saved.baseline[path].some(entry =>
+                !Array.isArray(entry) || entry.length !== 2 || !RECORD_ID_PATTERN.test(entry[0]) || typeof entry[1] !== 'string')) throw new Error('同步基线无效');
+              dataStore[field] = new Map(saved.baseline[path]);
+            }
+            Object.assign(dataStore, validateDataset(saved));
+            dataStore.localRevision = saved.revision;
+            dataStore.syncState = saved.syncState;
+            dataStore.hasCloudBaseline = Boolean(saved.hasCloudBaseline);
+            dataStore.pendingForceFull = Boolean(saved.pendingForceFull);
+          } else {
+            const read = key => JSON.parse(localStorage.getItem(key) || '[]');
+            Object.assign(dataStore, validateDataset({ patients: read(dataStore.keys.P), treatments: read(dataStore.keys.T), todos: read(dataStore.keys.O) }));
+            const state = JSON.parse(localStorage.getItem(dataStore.keys.D) || 'null');
+            if (state) dataStore.syncState = state;
+            // 旧版未同步数据没有可信基线，遇到同 ID 不同内容时必须由使用者选择。
+            if (!dataStore.syncState.dirty) dataStore.captureSyncState();
           }
-        } catch {
-          dataStore.syncState = { dirty: false, deletedPatientIds: [], deletedTreatmentIds: [], deletedTodoIds: [] };
-          dataStore.localStorageRecovered = true;
+          for (const key of ['deletedPatientIds', 'deletedTreatmentIds', 'deletedTodoIds']) {
+            dataStore.syncState[key] = (dataStore.syncState[key] || []).map(id => assertRecordId(id));
+          }
+        } catch (error) {
+          dataStore.localLoadFailed = true;
+          dataStore.syncError = `本地数据校验失败，已暂停写入。请先导出备份：${error.message}`;
         }
-        dataStore.compactLocalBackups();
         dataStore.rebuildStatsCache();
-        dataStore.captureSyncState();
-        dataStore.ensureDailyBackup();
-      },
-
-      persistSyncState() {
-        const value = JSON.stringify(dataStore.syncState);
-        try {
-          localStorage.setItem(dataStore.keys.D, value);
-        } catch {
-          dataStore.localStorageRecovered = true;
-          dataStore.persistLocalBackups([]);
-          try { localStorage.setItem(dataStore.keys.D, value); } catch { /* 云端同步仍可继续 */ }
+        if (!dataStore.localLoadFailed) {
+          dataStore.compactLocalBackups();
+          dataStore.ensureDailyBackup();
         }
+        app.updateSaveAlert();
       },
 
       markDeleted(type, ids) {
         const key = type === 'patient' ? 'deletedPatientIds' : type === 'todo' ? 'deletedTodoIds' : 'deletedTreatmentIds';
-        dataStore.syncState[key] = [...new Set([
-          ...dataStore.syncState[key],
-          ...ids.filter(Boolean)
-        ])];
+        dataStore.syncState[key] = [...new Set([...dataStore.syncState[key], ...ids.filter(Boolean)])];
         dataStore.syncState.dirty = true;
-        dataStore.persistSyncState();
       },
 
       mergeCloudWithLocal(cloudPatients, cloudTreatments, cloudTodos) {
-        const deletedPatients = new Set(dataStore.syncState.deletedPatientIds);
-        const deletedTreatments = new Set(dataStore.syncState.deletedTreatmentIds);
-        const deletedTodos = new Set(dataStore.syncState.deletedTodoIds);
-        const merge = (cloud, local, deleted) => {
-          const merged = new Map(cloud.filter(item => item?.id && !deleted.has(item.id)).map(item => [item.id, item]));
-          local.forEach(item => {
-            if (item?.id && !deleted.has(item.id)) merged.set(item.id, item);
-          });
-          return [...merged.values()];
-        };
-        return {
-          patients: merge(cloudPatients, dataStore.patients, deletedPatients),
-          treatments: merge(cloudTreatments, dataStore.treatments, deletedTreatments),
-          todos: merge(cloudTodos, dataStore.todos, deletedTodos)
-        };
+        const cloud = { patients: cloudPatients, treatments: cloudTreatments, todos: cloudTodos };
+        const result = { conflicts: [] };
+        for (const [path, field, deletedKey] of dataStore.collections) {
+          const remote = new Map(cloud[path].map(item => [item.id, item]));
+          const local = new Map(dataStore[path].map(item => [item.id, item]));
+          const base = dataStore[field];
+          const deleted = new Set(dataStore.syncState[deletedKey]);
+          const merged = [];
+          for (const id of new Set([...remote.keys(), ...local.keys(), ...base.keys(), ...deleted])) {
+            const localRecord = deleted.has(id) ? null : local.get(id) || null;
+            const remoteRecord = remote.get(id) || null;
+            const before = base.get(id) ?? null;
+            const here = recordJson(localRecord);
+            const there = recordJson(remoteRecord);
+            let chosen;
+            const explicitChoice = dataStore.pendingForceFull || deleted.has(id);
+            if (!explicitChoice && here === before) chosen = remoteRecord;
+            else if (there === before || here === there) chosen = localRecord;
+            else {
+              result.conflicts.push({ path, field, deletedKey, id, local: localRecord, cloud: remoteRecord });
+              chosen = localRecord;
+            }
+            if (chosen) merged.push(chosen);
+          }
+          result[path] = merged;
+        }
+        return result;
       },
 
       async refreshFromCloud() {
+        // 读取和上传共用一条队列，不能让旧的读取结果覆盖正在保存的修改。
         if (dataStore.refreshPromise) return dataStore.refreshPromise;
-        dataStore.refreshPromise = dataStore.performCloudRefresh();
-        try {
-          return await dataStore.refreshPromise;
-        } finally {
-          dataStore.refreshPromise = null;
+        if (dataStore.syncInProgress) {
+          dataStore.pendingSync = true;
+          return false;
         }
+        dataStore.refreshPromise = dataStore.performCloudRefresh();
+        try { return await dataStore.refreshPromise; }
+        finally { dataStore.refreshPromise = null; }
       },
 
       async performCloudRefresh() {
         dataStore.cloudLoading = true;
         dataStore.cloudLoadFailed = false;
-        const initialMutationVersion = dataStore.mutationVersion;
         let connected = false;
         try {
-          const res = await dataStore.fetchWithRetry(CONFIG.dbUrl);
-          const cloudData = await res.json();
-          connected = true;
-          const validatedCloud = dataStore.validateCloudData(cloudData);
-          const cloudPatients = validatedCloud.patients;
-          const cloudTreatments = validatedCloud.treatments;
-          const cloudTodos = validatedCloud.todos;
-          dataStore.cloudCollectionMode = Array.isArray(cloudData?.patients) && Array.isArray(cloudData?.treatments) && Array.isArray(cloudData?.todos) ? 'array' : 'object';
-          dataStore.hasCloudBaseline = true;
-          const cloudIsEmpty = !cloudData;
-          const hasPendingLocal = dataStore.syncState.dirty
-            || dataStore.mutationVersion !== initialMutationVersion
-            || (cloudIsEmpty && (dataStore.patients.length > 0 || dataStore.treatments.length > 0 || dataStore.todos.length > 0));
-          if (!hasPendingLocal) {
-            dataStore.patients = cloudPatients;
-            dataStore.treatments = cloudTreatments;
-            dataStore.todos = cloudTodos;
-            dataStore.rebuildStatsCache();
-            dataStore.persistLocal();
-            dataStore.captureSyncState();
-          } else {
-            const merged = dataStore.mergeCloudWithLocal(cloudPatients, cloudTreatments, cloudTodos);
-            dataStore.patients = merged.patients;
-            dataStore.treatments = merged.treatments;
-            dataStore.todos = merged.todos;
-            dataStore.rebuildStatsCache();
-            dataStore.persistLocal();
-            dataStore.syncedPatients = dataStore.collectionHashes(cloudPatients);
-            dataStore.syncedTreatments = dataStore.collectionHashes(cloudTreatments);
-            dataStore.syncedTodos = dataStore.collectionHashes(cloudTodos);
-            dataStore.syncedPatientIndexes = dataStore.collectionIndexes(cloudPatients);
-            dataStore.syncedTreatmentIndexes = dataStore.collectionIndexes(cloudTreatments);
-            dataStore.syncedTodoIndexes = dataStore.collectionIndexes(cloudTodos);
-            dataStore.syncState.dirty = true;
-            dataStore.persistSyncState();
-            dataStore.pendingSync = true;
+          if (dataStore.localLoadFailed || dataStore.localWriteConflict) throw new Error(dataStore.syncError);
+          const res = await dataStore.fetchWithRetry(CONFIG.dbUrl, { headers: { 'X-Firebase-ETag': 'true' } });
+          const raw = await res.json();
+          const cloud = dataStore.validateCloudData(raw);
+          if (!raw && !dataStore.hasCloudBaseline) {
+            dataStore.captureSyncState({ patients: [], treatments: [], todos: [] });
           }
-        } catch {
+          const merged = dataStore.mergeCloudWithLocal(cloud.patients, cloud.treatments, cloud.todos);
+          if (merged.conflicts.length) {
+            dataStore.syncConflict = { cloud, conflicts: merged.conflicts };
+            throw new Error(`有 ${merged.conflicts.length} 条资料在本机和云端存在不同修改，请导出备份后选择保留的版本。`);
+          }
+          Object.assign(dataStore, validateDataset(merged));
+          dataStore.captureSyncState(cloud);
+          dataStore.hasCloudBaseline = true;
+          dataStore.syncConflict = null;
+          dataStore.syncError = '';
+          dataStore.syncState.dirty = dataStore.hasLocalChanges();
+          dataStore.rebuildStatsCache();
+          dataStore.persistLocal();
+          dataStore.pendingSync = dataStore.syncState.dirty;
+          connected = true;
+        } catch (error) {
           dataStore.cloudLoadFailed = true;
-          ui.showToast('未能连接云端，已进入本地离线模式', 'warning');
+          dataStore.syncError = error.message || '未能连接云端，本机修改仍保留，稍后可重试同步。';
+        } finally {
+          dataStore.cloudLoading = false;
+          app.updateSaveAlert();
         }
-        dataStore.cloudLoading = false;
-        if (dataStore.pendingSync) {
+        if (connected && dataStore.pendingSync) {
           dataStore.pendingSync = false;
-          dataStore.save({ mutation: false, forceFull: true });
+          dataStore.save({ mutation: false });
         }
         return connected;
       },
@@ -1511,160 +1565,190 @@ window.CLINIC_CONFIG = Object.freeze({
       },
 
       validateCloudData(cloudData) {
-        return {
-          patients: validateCollection(dataStore.normalizeCloudCollection(cloudData?.patients), 'patient'),
-          treatments: validateCollection(dataStore.normalizeCloudCollection(cloudData?.treatments), 'treatment'),
-          todos: validateCollection(dataStore.normalizeCloudCollection(cloudData?.todos), 'todo')
-        };
-      },
-
-      collectionToObject(collection) {
-        return Object.fromEntries(collection.filter(item => item?.id).map(item => [item.id, item]));
+        if (cloudData != null && (typeof cloudData !== 'object' || Array.isArray(cloudData))) throw new Error('云端数据格式无效');
+        for (const path of ['patients', 'treatments', 'todos']) {
+          if (cloudData?.[path] != null && typeof cloudData[path] !== 'object') throw new Error('云端数据集合格式无效');
+        }
+        return validateDataset({
+          patients: dataStore.normalizeCloudCollection(cloudData?.patients),
+          treatments: dataStore.normalizeCloudCollection(cloudData?.treatments),
+          todos: dataStore.normalizeCloudCollection(cloudData?.todos)
+        });
       },
 
       collectionHashes(collection) {
-        return new Map(collection.filter(item => item?.id).map(item => [item.id, JSON.stringify(item)]));
+        return new Map(collection.map(item => [item.id, recordJson(item)]));
       },
 
-      collectionIndexes(collection) {
-        return new Map(collection.map((item, index) => [item?.id, index]).filter(([id]) => id));
+      captureSyncState(snapshot = dataStore) {
+        for (const [path, field] of dataStore.collections) dataStore[field] = dataStore.collectionHashes(snapshot[path]);
       },
 
-      captureSyncState() {
-        dataStore.syncedPatients = dataStore.collectionHashes(dataStore.patients);
-        dataStore.syncedTreatments = dataStore.collectionHashes(dataStore.treatments);
-        dataStore.syncedTodos = dataStore.collectionHashes(dataStore.todos);
-        dataStore.syncedPatientIndexes = dataStore.collectionIndexes(dataStore.patients);
-        dataStore.syncedTreatmentIndexes = dataStore.collectionIndexes(dataStore.treatments);
-        dataStore.syncedTodoIndexes = dataStore.collectionIndexes(dataStore.todos);
-      },
-
-      buildCollectionPatch(collection, synced, syncedIndexes, path) {
-        const patch = {};
-        const current = dataStore.collectionHashes(collection);
-        const currentIndexes = dataStore.collectionIndexes(collection);
-        const requiresReplacement = [...syncedIndexes].some(([id, index]) => currentIndexes.get(id) !== index);
-        if (requiresReplacement) {
-          patch[path] = dataStore.cloudCollectionMode === 'array' ? collection : dataStore.collectionToObject(collection);
-        } else {
-          current.forEach((json, id) => {
-            if (synced.get(id) === json) return;
-            const key = dataStore.cloudCollectionMode === 'array' ? currentIndexes.get(id) : id;
-            patch[`${path}/${key}`] = JSON.parse(json);
-          });
-        }
-        return { patch, current, currentIndexes };
+      hasLocalChanges() {
+        return dataStore.pendingForceFull || dataStore.collections.some(([path, field, deletedKey]) => {
+          const current = dataStore.collectionHashes(dataStore[path]);
+          return dataStore.syncState[deletedKey].length || current.size !== dataStore[field].size
+            || [...current].some(([id, json]) => dataStore[field].get(id) !== json);
+        });
       },
 
       persistLocal() {
-        const patients = JSON.stringify(dataStore.patients);
-        const treatments = JSON.stringify(dataStore.treatments);
-        const todos = JSON.stringify(dataStore.todos);
-        try {
-          localStorage.setItem(dataStore.keys.P, patients);
-          localStorage.setItem(dataStore.keys.T, treatments);
-          localStorage.setItem(dataStore.keys.O, todos);
-          return true;
-        } catch {
-          dataStore.localStorageRecovered = true;
-          dataStore.persistLocalBackups([]);
-          try {
-            localStorage.setItem(dataStore.keys.P, patients);
-            localStorage.setItem(dataStore.keys.T, treatments);
-            localStorage.setItem(dataStore.keys.O, todos);
-            return true;
-          } catch {
-            return false;
+        if (dataStore.localLoadFailed || dataStore.localWriteConflict) {
+          dataStore.localSaveFailed = true;
+          app.updateSaveAlert();
+          return false;
+        }
+        const revision = uid('state');
+        const value = JSON.stringify({
+          version: 2, revision, ...dataStore.snapshot(), syncState: dataStore.syncState,
+          hasCloudBaseline: dataStore.hasCloudBaseline,
+          pendingForceFull: dataStore.pendingForceFull,
+          baseline: Object.fromEntries(dataStore.collections.map(([path, field]) => [path, [...dataStore[field]]]))
+        });
+        const write = () => {
+          const existing = localStorage.getItem(dataStore.keys.S);
+          if (!dataStore.recoveringLocal && existing && JSON.parse(existing).revision !== dataStore.localRevision) {
+            dataStore.localWriteConflict = true;
+            dataStore.syncError = '另一个页面已保存数据。本页修改仍在，请导出备份后重新打开本页。';
+            throw new Error('其他页面正在编辑');
           }
+          // 数据、离线修改和基线一次写入，避免多份 localStorage 半写入。
+          localStorage.setItem(dataStore.keys.S, value);
+          dataStore.localRevision = revision;
+          dataStore.recoveringLocal = false;
+          dataStore.localSaveFailed = false;
+          dataStore.localSaveError = '';
+          for (const key of [dataStore.keys.P, dataStore.keys.T, dataStore.keys.O, dataStore.keys.D]) {
+            try { localStorage.removeItem(key); } catch { /* 新版完整状态已保存 */ }
+          }
+          return true;
+        };
+        try { return write(); }
+        catch {
+          if (!dataStore.localWriteConflict) {
+            // 先释放旧快照；完整状态写入失败时保留原有正式数据。
+            dataStore.persistLocalBackups([]);
+            try { return write(); } catch { /* 保留内存中的修改供导出 */ }
+          }
+          dataStore.localSaveFailed = true;
+          app.updateSaveAlert();
+          return false;
         }
       },
 
       save({ sync = true, mutation = true, forceFull = false } = {}) {
-        if (forceFull) dataStore.pendingForceFull = true;
-        if (mutation) dataStore.mutationVersion += 1;
-        if (mutation) {
-          dataStore.syncState.dirty = true;
-          dataStore.persistSyncState();
+        try { validateDataset(dataStore); }
+        catch (error) {
+          dataStore.localSaveFailed = true;
+          dataStore.localSaveError = `资料校验失败，已暂停保存。请导出备份并核对：${error.message}`;
+          app.updateSaveAlert();
+          return false;
         }
-        dataStore.persistLocal();
+        if (forceFull) {
+          dataStore.pendingForceFull = true;
+          for (const [path, , deletedKey] of dataStore.collections) {
+            const restoredIds = new Set(dataStore[path].map(record => record.id));
+            dataStore.syncState[deletedKey] = dataStore.syncState[deletedKey].filter(id => !restoredIds.has(id));
+          }
+        }
+        if (mutation) {
+          dataStore.mutationVersion += 1;
+          dataStore.syncState.dirty = true;
+        }
+        const persisted = dataStore.persistLocal();
         dataStore.rebuildStatsCache();
         app.updateNotebookBadge?.();
         app.updateTodoBadge?.();
         if (!$('todo-drawer')?.classList.contains('translate-x-full')) app.renderTodos?.();
-        if (!sync) return true;
-
+        app.updateSaveAlert();
+        if (!sync || dataStore.localLoadFailed || dataStore.localWriteConflict) return persisted;
         app.updateBadge?.('pending');
-
         clearTimeout(dataStore.saveTimer);
-        if (dataStore.cloudLoading) {
+        dataStore.saveTimer = setTimeout(() => dataStore.syncToCloud(), 400);
+        return persisted;
+      },
+
+      async syncToCloud() {
+        if (dataStore.cloudLoading || dataStore.syncInProgress) {
           dataStore.pendingSync = true;
-          return true;
+          return false;
         }
-        dataStore.saveTimer = setTimeout(async () => {
-          if (dataStore.cloudLoading) {
-            dataStore.pendingSync = true;
-            return;
-          }
-          // 同一份云端基线只能由一个保存请求更新；否则连续扣次时，较早请求
-          // 可能在较晚请求之后完成，并把同步基线退回到旧快照。
-          if (dataStore.syncInProgress) {
-            dataStore.pendingSync = true;
-            return;
-          }
-          dataStore.syncInProgress = true;
-          const syncForceFull = dataStore.pendingForceFull;
-          dataStore.pendingForceFull = false;
-          const syncVersion = dataStore.mutationVersion;
-          try {
-            const patientChanges = dataStore.buildCollectionPatch(dataStore.patients, dataStore.syncedPatients, dataStore.syncedPatientIndexes, 'patients');
-            const treatmentChanges = dataStore.buildCollectionPatch(dataStore.treatments, dataStore.syncedTreatments, dataStore.syncedTreatmentIndexes, 'treatments');
-            const todoChanges = dataStore.buildCollectionPatch(dataStore.todos, dataStore.syncedTodos, dataStore.syncedTodoIndexes, 'todos');
-            const lastUpdate = new Date().toLocaleString();
-            if (!dataStore.hasCloudBaseline || syncForceFull || dataStore.syncState.deletedPatientIds.length || dataStore.syncState.deletedTreatmentIds.length || dataStore.syncState.deletedTodoIds.length) {
-              await dataStore.fetchWithRetry(CONFIG.dbUrl, {
-                method: 'PUT',
-                body: JSON.stringify({
-                  patients: dataStore.patients,
-                  treatments: dataStore.treatments,
-                  todos: dataStore.todos,
-                  lastUpdate
-                })
-              });
-              dataStore.cloudCollectionMode = 'array';
-              dataStore.hasCloudBaseline = true;
-            } else {
-              const patch = { ...patientChanges.patch, ...treatmentChanges.patch, ...todoChanges.patch, lastUpdate };
-              await dataStore.fetchWithRetry(CONFIG.dbUrl, {
-                method: 'PATCH',
-                body: JSON.stringify(patch)
-              });
+        if (dataStore.localLoadFailed || dataStore.localWriteConflict) return false;
+        dataStore.syncInProgress = true;
+        dataStore.pendingSync = false;
+        let success = false;
+        try {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const res = await dataStore.fetchWithRetry(CONFIG.dbUrl, { headers: { 'X-Firebase-ETag': 'true' } });
+            const raw = await res.json();
+            const cloud = dataStore.validateCloudData(raw);
+            const etag = res.headers.get('ETag');
+            if (!etag) throw new Error('未取得云端版本，已暂停上传以保护数据，请重试。');
+            if (!raw && !dataStore.hasCloudBaseline) dataStore.captureSyncState({ patients: [], treatments: [], todos: [] });
+            const merged = dataStore.mergeCloudWithLocal(cloud.patients, cloud.treatments, cloud.todos);
+            if (merged.conflicts.length) {
+              dataStore.syncConflict = { cloud, conflicts: merged.conflicts };
+              throw new Error(`有 ${merged.conflicts.length} 条资料在本机和云端存在不同修改，请导出备份后选择保留的版本。`);
             }
-            dataStore.syncedPatients = patientChanges.current;
-            dataStore.syncedTreatments = treatmentChanges.current;
-            dataStore.syncedTodos = todoChanges.current;
-            dataStore.syncedPatientIndexes = patientChanges.currentIndexes;
-            dataStore.syncedTreatmentIndexes = treatmentChanges.currentIndexes;
-            dataStore.syncedTodoIndexes = todoChanges.currentIndexes;
+            dataStore.syncConflict = null;
+            const snapshot = validateDataset(JSON.parse(JSON.stringify(merged)));
+            const localAtSend = dataStore.snapshot();
+            const syncVersion = dataStore.mutationVersion;
+            try {
+              // 每次重试都重新读取、合并并取得 ETag；绝不盲目重发旧的覆盖请求。
+              await dataStore.fetchWithRetry(CONFIG.dbUrl, {
+                method: 'PUT', headers: { 'Content-Type': 'application/json', 'if-match': etag },
+                body: JSON.stringify({ ...(raw || {}), ...snapshot, lastUpdate: new Date().toISOString() })
+              }, 0);
+            } catch (error) {
+              if (error.status === 412 && attempt < 2) continue;
+              throw error;
+            }
+            // 请求期间的新修改留在本机，下次以刚写入的快照为基线再合并。
             if (dataStore.mutationVersion === syncVersion) {
+              Object.assign(dataStore, snapshot);
+              dataStore.pendingForceFull = false;
               dataStore.syncState = { dirty: false, deletedPatientIds: [], deletedTreatmentIds: [], deletedTodoIds: [] };
-              dataStore.persistSyncState();
-              app.updateBadge();
             } else {
-              app.updateBadge?.('pending');
-              dataStore.save({ mutation: false });
+              // 将请求期间的修改重放到刚上传的完整结果上，保留此次从其他设备合入的记录。
+              dataStore.captureSyncState(localAtSend);
+              const rebased = dataStore.mergeCloudWithLocal(snapshot.patients, snapshot.treatments, snapshot.todos);
+              Object.assign(dataStore, { patients: rebased.patients, treatments: rebased.treatments, todos: rebased.todos });
+              dataStore.syncConflict = rebased.conflicts.length ? { cloud: snapshot, conflicts: rebased.conflicts } : null;
+              for (const [path, , deletedKey] of dataStore.collections) {
+                dataStore.syncState[deletedKey] = dataStore.syncState[deletedKey].filter(id => snapshot[path].some(record => record.id === id));
+              }
+              dataStore.syncState.dirty = true;
+              dataStore.pendingSync = true;
             }
-          } catch {
-            if (syncForceFull) dataStore.pendingForceFull = true;
-            app.updateBadge?.('offline');
-          } finally {
-            dataStore.syncInProgress = false;
-            if (dataStore.pendingSync && !dataStore.cloudLoading) {
-              dataStore.pendingSync = false;
-              dataStore.save({ mutation: false, forceFull: dataStore.pendingForceFull });
+            dataStore.captureSyncState(snapshot);
+            if (dataStore.syncConflict) {
+              for (const conflict of dataStore.syncConflict.conflicts) {
+                const before = localAtSend[conflict.path].find(record => record.id === conflict.id);
+                if (before) dataStore[conflict.field].set(conflict.id, recordJson(before));
+                else dataStore[conflict.field].delete(conflict.id);
+              }
             }
+            dataStore.hasCloudBaseline = true;
+            dataStore.syncError = dataStore.syncConflict ? '上传期间同一条资料发生了不同修改，请选择保留的版本。' : '';
+            dataStore.persistLocal();
+            dataStore.rebuildStatsCache();
+            app.refreshViews?.();
+            success = true;
+            break;
           }
-        }, 400);
-        return true;
+        } catch (error) {
+          dataStore.syncError = dataStore.syncConflict ? error.message : `云端未同步：${error.message || '连接失败'}。本机修改仍保留，可稍后重试。`;
+        } finally {
+          dataStore.syncInProgress = false;
+          app.updateSaveAlert();
+          app.updateBadge(success ? (dataStore.syncState.dirty ? 'pending' : 'online') : 'offline');
+          if (success && dataStore.pendingSync) {
+            dataStore.pendingSync = false;
+            dataStore.save({ mutation: false });
+          }
+        }
+        return success;
       },
 
       getPatient(id) {
@@ -1917,10 +2001,12 @@ window.CLINIC_CONFIG = Object.freeze({
 
       setLastUndo(record) {
         if (!record?.ids?.length) return;
-        localStorage.setItem(dataStore.keys.U, JSON.stringify({ ...record, createdAt: Date.now() }));
+        dataStore.memoryUndo = { ...record, createdAt: Date.now() };
+        try { localStorage.setItem(dataStore.keys.U, JSON.stringify(dataStore.memoryUndo)); } catch { /* 保存主数据仍须继续 */ }
       },
 
       getLastUndo() {
+        if (dataStore.memoryUndo) return dataStore.memoryUndo;
         try {
           const record = JSON.parse(localStorage.getItem(dataStore.keys.U) || 'null');
           if (!record?.ids?.length) return null;
@@ -1931,11 +2017,12 @@ window.CLINIC_CONFIG = Object.freeze({
       },
 
       clearLastUndo() {
-        localStorage.removeItem(dataStore.keys.U);
+        dataStore.memoryUndo = null;
+        try { localStorage.removeItem(dataStore.keys.U); } catch { /* 不阻断流水保存 */ }
       },
 
       exportFullBackup() {
-        if (dataStore.patients.length === 0) return ui.showToast('暂无可导出的门诊数据', 'warning');
+        if (!dataStore.patients.length && !dataStore.todos.length && !dataStore.treatments.length) return ui.showToast('暂无可导出的门诊数据', 'warning');
         const wb = XLSX.utils.book_new();
         const wsP = XLSX.utils.json_to_sheet(dataStore.patients.map(p => {
           const s = dataStore.calcStats(p.id);
@@ -1997,6 +2084,80 @@ window.CLINIC_CONFIG = Object.freeze({
     };
 
     const app = {
+      updateSaveAlert() {
+        const alert = $('save-alert');
+        if (!alert) return;
+        const message = dataStore.localSaveFailed
+          ? dataStore.localSaveError || dataStore.syncError || '本机存储写入失败，最新修改仍在当前页面。请立即导出备份，保存成功前不要关闭页面。'
+          : dataStore.syncError;
+        alert.classList.toggle('hidden', !message);
+        setText('save-alert-message', message);
+        const versions = $('save-alert-versions');
+        if (versions) {
+          const labels = { name: '姓名', phone: '电话', gender: '性别', age: '年龄', source: '渠道', tags: '标签', remark: '备注', lenderId: '用卡人', referrerId: '推荐人', borrowerId: '实际治疗人', date: '日期', type: '类型', count: '次数', amount: '金额', income: '预计收入', courseNo: '编号', moxaTotal: '艾灸总次', moxaCount: '本次艾灸', startTime: '开始', endTime: '结束', notebookPending: '待登记', notebookCopiedAt: '登记时间', text: '内容', dueDate: '待办日期', completed: '完成', completedAt: '完成时间' };
+          const describe = (record, fields) => {
+            if (!record) return '已删除';
+            return fields.map(key => {
+              let value = record[key];
+              if (['lenderId', 'referrerId', 'borrowerId'].includes(key) && value) value = dataStore.getPatient(value)?.name || '关联档案';
+              if (key === 'type') value = { purchase: '充次', consume: '扣次', medicine: '开药' }[value];
+              if (Array.isArray(value)) value = value.join('、');
+              if (typeof value === 'boolean') value = value ? '是' : '否';
+              return `${labels[key]}：${value == null || value === '' ? '未填写' : value}`;
+            }).join('；') || '其他资料有变化，请导出备份核对';
+          };
+          const conflicts = dataStore.syncConflict?.conflicts || [];
+          versions.classList.toggle('hidden', !conflicts.length);
+          versions.textContent = conflicts.slice(0, 20).map(conflict => {
+            const record = conflict.local || conflict.cloud;
+            const title = { patients: '患者', treatments: '流水', todos: '待办' }[conflict.path];
+            const name = record.name || record.text || dataStore.getPatient(record.pid)?.name || record.date || '';
+            const fields = Object.keys(labels).filter(key => recordJson(conflict.local?.[key]) !== recordJson(conflict.cloud?.[key]));
+            return `${title} · ${name}\n本机：${describe(conflict.local, fields)}\n云端：${describe(conflict.cloud, fields)}`;
+          }).join('\n\n') + (conflicts.length > 20 ? `\n另有 ${conflicts.length - 20} 条，请导出备份查看。` : '');
+        }
+        for (const id of ['save-alert-local', 'save-alert-cloud']) $(id)?.classList.toggle('hidden', !dataStore.syncConflict);
+      },
+
+      exportRecoveryBackup() {
+        // 失败时直接导出内存数据，不依赖 localStorage 或表格库。
+        const readStored = key => { try { return localStorage.getItem(key); } catch { return null; } };
+        const backup = {
+          format: 'clinic-recovery-v2', exportedAt: new Date().toISOString(),
+          local: dataStore.snapshot(), cloud: dataStore.syncConflict?.cloud || null,
+          storedLocal: Object.fromEntries(['S', 'P', 'T', 'O', 'D'].map(key => [key, readStored(dataStore.keys[key])]))
+        };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `门诊恢复备份_${getLocalDateString()}.json`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      },
+
+      resolveSyncConflict(choice) {
+        const pending = dataStore.syncConflict;
+        if (!pending) return;
+        const label = choice === 'local' ? '本机' : '云端';
+        ui.showConfirm(`冲突资料采用${label}版本？`, `仅处理当前 ${pending.conflicts.length} 条冲突资料，其他修改继续保留。会先导出包含两份资料的恢复备份。`, true, () => {
+          app.exportRecoveryBackup();
+          for (const conflict of pending.conflicts) {
+            const { path, field, deletedKey, id, cloud } = conflict;
+            if (cloud) dataStore[field].set(id, recordJson(cloud));
+            else dataStore[field].delete(id);
+            if (choice === 'cloud') {
+              dataStore[path] = dataStore[path].filter(record => record.id !== id);
+              if (cloud) dataStore[path].push(JSON.parse(JSON.stringify(cloud)));
+              dataStore.syncState[deletedKey] = dataStore.syncState[deletedKey].filter(value => value !== id);
+            }
+          }
+          dataStore.syncConflict = null;
+          dataStore.syncError = '';
+          dataStore.save();
+          app.refreshViews();
+        });
+      },
+
       state: {
         search: '',
         currentPage: 'patients',
@@ -2067,6 +2228,14 @@ window.CLINIC_CONFIG = Object.freeze({
           if (event.persisted) app.refreshAfterResume({ force: true });
         });
         window.addEventListener('online', () => app.refreshAfterResume({ force: true }));
+        window.addEventListener('beforeunload', event => {
+          if (!dataStore.localSaveFailed) return;
+          event.preventDefault();
+          event.returnValue = '';
+        });
+        window.matchMedia('(min-width: 768px)').addEventListener('change', () => {
+          if (app.state.currentPage === 'patients') app.renderList();
+        });
       },
 
       async verifyAuth() {
@@ -2109,6 +2278,7 @@ window.CLINIC_CONFIG = Object.freeze({
       },
 
       updateBadge(status = 'online') {
+        if (dataStore.localSaveFailed) status = 'offline';
         const b = $('data-status-badge');
         const dot = $('sync-status-dot');
         const dotClasses = {
@@ -2143,7 +2313,7 @@ window.CLINIC_CONFIG = Object.freeze({
           b.className = 'hidden md:inline-flex items-center px-3 py-1.5 text-xs font-bold bg-amber-50 text-amber-600 rounded-full';
           return;
         }
-        b.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500 mr-1.5 animate-pulse"></span>云端同步中 | 在线: ${dataStore.patients.length}人`;
+        b.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500 mr-1.5"></span>云端已同步 | ${dataStore.patients.length}人`;
         b.className = 'hidden md:inline-flex items-center px-3 py-1.5 text-xs font-bold bg-emerald-50/80 text-emerald-700 rounded-full border border-emerald-100';
       },
 
@@ -2391,12 +2561,26 @@ window.CLINIC_CONFIG = Object.freeze({
       },
 
       getNextCourseNo() {
-        const numericCourseNos = dataStore.treatments
-          .filter(t => t.type === 'purchase' && /^\d+$/.test(String(t.courseNo || '')))
-          .map(t => String(t.courseNo));
-        if (!numericCourseNos.length) return '';
-        const current = numericCourseNos.reduce((max, value) => BigInt(value) > BigInt(max) ? value : max);
-        return (BigInt(current) + 1n).toString().padStart(current.length, '0');
+        const usedNumbers = new Set();
+        let latestPurchase = null;
+        for (const record of dataStore.treatments) {
+          const courseNo = String(record.courseNo || '');
+          if (record.type !== 'purchase' || !/^\d+$/.test(courseNo)) continue;
+          usedNumbers.add(courseNo);
+          if (!latestPurchase || compareRecordsNewestFirst(record, latestPurchase) < 0) {
+            latestPurchase = record;
+          }
+        }
+        if (!latestPurchase) return '';
+
+        const current = String(latestPurchase.courseNo);
+        let nextNumber = BigInt(current) + 1n;
+        let nextCourseNo = nextNumber.toString().padStart(current.length, '0');
+        while (usedNumbers.has(nextCourseNo)) {
+          nextNumber += 1n;
+          nextCourseNo = nextNumber.toString().padStart(current.length, '0');
+        }
+        return nextCourseNo;
       },
 
       getCourseNo(inputId) {
@@ -3679,6 +3863,7 @@ window.CLINIC_CONFIG = Object.freeze({
             .filter(t => app.getTreatmentBillingPid(t) === pid)
             .map(t => t.id);
           dataStore.treatments = dataStore.treatments.filter(t => !removedTreatmentIds.includes(t.id));
+          dataStore.patients.forEach(patient => { if (patient.referrerId === pid) patient.referrerId = null; });
           dataStore.patients = dataStore.patients.filter(p => p.id !== pid);
           dataStore.markDeleted('treatment', removedTreatmentIds);
           dataStore.markDeleted('patient', [pid]);
@@ -4850,22 +5035,23 @@ window.CLINIC_CONFIG = Object.freeze({
       },
 
       confirmClearData() {
-        ui.showConfirm('确定彻底重置门诊数据吗？', '清空所有记录且无法恢复。请确认已做好备份。', true, async () => {
-          ui.showToast('正在执行数据抹除...', 'info');
-          dataStore.createLocalSnapshot('清空前快照');
-          try {
-            await dataStore.fetchWithRetry(CONFIG.dbUrl, { method: 'PUT', body: JSON.stringify({ patients: [], treatments: [], todos: [], lastUpdate: new Date().toLocaleString() }) });
-          } catch {
-            ui.showToast('云端连接失败，仅清空本地数据', 'warning');
-          }
-          localStorage.removeItem(dataStore.keys.P);
-          localStorage.removeItem(dataStore.keys.T);
-          localStorage.removeItem(dataStore.keys.O);
-          localStorage.removeItem(dataStore.keys.D);
+        ui.showConfirm('确定彻底重置门诊数据吗？', '将清空本机及云端所有记录。执行前会保留恢复备份。', true, async () => {
+          if (dataStore.syncInProgress || dataStore.cloudLoading) return ui.showToast('正在同步，请稍后再清空', 'warning');
+          if (dataStore.localLoadFailed || dataStore.localWriteConflict) return ui.showToast('请先处理页面顶部的保存提示', 'warning');
+          if (!dataStore.createLocalSnapshot('清空前快照')) app.exportRecoveryBackup();
+          dataStore.patients = [];
+          dataStore.treatments = [];
+          dataStore.todos = [];
           dataStore.clearLastUndo();
+          const persisted = dataStore.save({ sync: false, forceFull: true });
+          const synced = await dataStore.syncToCloud();
+          if (!persisted || !synced) {
+            app.refreshViews();
+            return ui.showToast('清空尚未完成，请查看页面顶部提示；清空前的备份已保留', 'warning');
+          }
           authSession.clear();
           localAccess.clearSession();
-          setTimeout(() => location.reload(), 500);
+          location.reload();
         });
       },
 
@@ -4874,14 +5060,15 @@ window.CLINIC_CONFIG = Object.freeze({
         if (!backups.length) return ui.showToast('暂无可恢复的自动快照', 'warning');
         const latest = backups.find(item => item.reason === '每日自动快照') || backups[0];
         ui.showConfirm('恢复最近本地快照吗？', `将恢复 ${latest.date} 的“${latest.reason}”，当前数据会被覆盖。`, true, () => {
-          dataStore.createLocalSnapshot('恢复前快照');
-          dataStore.patients = Array.isArray(latest.patients) ? latest.patients : [];
-          dataStore.treatments = Array.isArray(latest.treatments) ? latest.treatments : [];
-          dataStore.todos = Array.isArray(latest.todos) ? latest.todos : dataStore.todos;
-          dataStore.clearLastUndo();
-          dataStore.save({ forceFull: true });
-          app.refreshViews();
-          ui.showToast('已恢复最近本地快照', 'success');
+          try {
+            const restored = validateDataset(JSON.parse(JSON.stringify({ patients: latest.patients, treatments: latest.treatments, todos: latest.todos || dataStore.todos })));
+            if (!dataStore.createLocalSnapshot('恢复前快照')) app.exportRecoveryBackup();
+            Object.assign(dataStore, restored);
+            dataStore.clearLastUndo();
+            const saved = dataStore.save({ forceFull: true });
+            app.refreshViews();
+            if (saved) ui.showToast('快照已恢复到本机，等待云端同步', 'success');
+          } catch (error) { ui.showToast(error.message, 'error'); }
         });
       },
 
@@ -4913,8 +5100,32 @@ window.CLINIC_CONFIG = Object.freeze({
         }
       },
 
+      async importRecoveryBackup(file) {
+        try {
+          const backup = JSON.parse(await file.text());
+          if (backup.format !== 'clinic-recovery-v2') throw new Error('恢复备份格式无效');
+          const restored = validateDataset(backup.local);
+          ui.showConfirm('导入恢复备份？', '将使用备份中的本机版本覆盖当前资料，并保留导入前快照。云端冲突仍需单独确认。', true, () => {
+            if (dataStore.localLoadFailed || dataStore.localWriteConflict) {
+              app.exportRecoveryBackup();
+              dataStore.localLoadFailed = false;
+              dataStore.localWriteConflict = false;
+              dataStore.recoveringLocal = true;
+              dataStore.syncConflict = null;
+            }
+            if (!dataStore.createLocalSnapshot('导入前快照')) app.exportRecoveryBackup();
+            Object.assign(dataStore, restored);
+            dataStore.clearLastUndo();
+            const saved = dataStore.save({ forceFull: true });
+            app.refreshViews();
+            if (saved) ui.showToast('恢复备份已导入本机，等待云端同步', 'success');
+          });
+        } catch (error) { ui.showToast(error.message || '无法读取恢复备份', 'error'); }
+      },
+
       importExcel(file) {
         if (!file) return;
+        if (/\.json$/i.test(file.name)) return app.importRecoveryBackup(file);
         ui.showConfirm('数据覆盖警告', '导入备份会覆盖当前本地及云端数据。继续吗？', true, () => {
           const reader = new FileReader();
           reader.onload = (evt) => {
@@ -4948,18 +5159,18 @@ window.CLINIC_CONFIG = Object.freeze({
                   id: row['记录ID(勿动)'] || uid(`t_${index}`),
                   pid,
                   borrowerId: row['实际用卡人ID'] || null,
-                  date: utils.parseExcelDate(row['日期']),
-                  type: row['类型'] === '充次' ? 'purchase' : row['类型'] === '开药' ? 'medicine' : 'consume',
+                  date: row['日期'] ? utils.parseExcelDate(row['日期']) : '',
+                  type: ({ '充次': 'purchase', '开药': 'medicine', '扣次': 'consume' })[row['类型']],
                   courseNo: row['编号'] ? String(row['编号']).trim() : '',
-                  moxaTotal: Number(row['艾灸总次']) || 0,
+                  moxaTotal: row['艾灸总次'] ?? 0,
                   moxaCount: row['本次艾灸'] === '是' ? 1 : 0,
                   startTime: row['开始时间'] ? String(row['开始时间']).trim() : '',
                   endTime: row['结束时间'] ? String(row['结束时间']).trim() : '',
                   notebookPending: row['本子待登记'] === '是',
                   notebookCopiedAt: row['本子已登记时间'] ? String(row['本子已登记时间']).trim() : '',
-                  count: Number(row['变动次']) || 0,
-                  amount: Number(row['金额']) || 0,
-                  income: Number(row['预计收入']) || 0,
+                  count: row['变动次'] ?? 0,
+                  amount: row['金额'] ?? 0,
+                  income: row['预计收入'] ?? 0,
                   remark: row['备注'] || ''
                 };
               }), 'treatment');
@@ -4989,13 +5200,22 @@ window.CLINIC_CONFIG = Object.freeze({
                     completedAt: row['完成时间'] ? String(row['完成时间']).trim() : ''
                   })), 'todo')
                 : dataStore.todos;
-              dataStore.createLocalSnapshot('导入前快照');
+              validateDataset({ patients: newPatients, treatments: newTreatments, todos: newTodos });
+              if (dataStore.localLoadFailed || dataStore.localWriteConflict) {
+                app.exportRecoveryBackup();
+                dataStore.localLoadFailed = false;
+                dataStore.localWriteConflict = false;
+                dataStore.recoveringLocal = true;
+                dataStore.syncConflict = null;
+              }
+              if (!dataStore.createLocalSnapshot('导入前快照')) app.exportRecoveryBackup();
               dataStore.patients = newPatients;
               dataStore.treatments = newTreatments;
               dataStore.todos = newTodos;
-              dataStore.save({ forceFull: true });
-              ui.showToast('备份导入成功，正在刷新', 'success');
-              setTimeout(() => location.reload(), 1000);
+              dataStore.clearLastUndo();
+              const saved = dataStore.save({ forceFull: true });
+              app.refreshViews();
+              if (saved) ui.showToast('备份已导入本机，等待云端同步', 'success');
             } catch (error) {
               ui.showToast(error.message, 'error');
               $('import-excel').value = '';
@@ -5069,6 +5289,10 @@ window.CLINIC_CONFIG = Object.freeze({
           ui.openModal('modal-maintenance');
         });
         $('export-backup').addEventListener('click', dataStore.exportFullBackup);
+        $('save-alert-export').addEventListener('click', app.exportRecoveryBackup);
+        $('save-alert-retry').addEventListener('click', () => dataStore.save({ mutation: false }));
+        $('save-alert-local').addEventListener('click', () => app.resolveSyncConflict('local'));
+        $('save-alert-cloud').addEventListener('click', () => app.resolveSyncConflict('cloud'));
         $('restore-last-snapshot').addEventListener('click', app.restoreLastSnapshot);
         $('open-merge').addEventListener('click', () => {
           ui.closeModal('modal-maintenance');
